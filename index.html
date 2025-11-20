@@ -1,0 +1,916 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc, updateDoc, deleteDoc, query } from 'firebase/firestore';
+import { Loader2, Zap, Save, List, Edit, Trash2, CheckCircle, XCircle, Moon, CornerUpRight, Copy, Briefcase, User, Feather } from 'lucide-react';
+
+// Variáveis globais de ambiente (disponibilizadas pelo Canvas)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const apiKey = ""; 
+
+// --- Constantes de Categoria ---
+const CATEGORIES = {
+    PESSOAL: 'Pessoal',
+    TRABALHO: 'Trabalho'
+};
+
+// --- Configuração das Perguntas do Prompt de IA ---
+const QUESTIONS = [
+  { id: 'categoria', label: '0. Tipo de Projeto:', type: 'select', options: [CATEGORIES.PESSOAL, CATEGORIES.TRABALHO], placeholder: 'Selecione a categoria', required: true },
+  { 
+    id: 'nome', 
+    label: '1. Nome Desejado para o Novo Aplicativo:', 
+    type: 'text', 
+    placeholder: 'Ex: "Gerenciador de Foco" (A IA escolherá se deixado vazio)', 
+    required: false
+  }, 
+  { id: 'objetivo', label: '2. Qual é o Objetivo Principal e ÚNICO do App?', type: 'textarea', placeholder: 'Ex: "Ajudar utilizadores a rastrear o tempo gasto em tarefas e bloquear distrações."', required: true },
+  { id: 'funcionamento', label: '3. Como quer que o App funcione (Funcionalidades principais)?', type: 'textarea', placeholder: 'Ex: "O utilizador deve poder criar uma lista de tarefas, iniciar um cronómetro para cada tarefa e visualizar gráficos de produtividade semanais."', required: false },
+  { id: 'publico', label: '4. Quem é o Público-Alvo Específico?', type: 'text', placeholder: 'Ex: "Trabalhadores remotos e estudantes entre 18 e 35 anos."', required: false },
+  
+  // Pergunta 5 (ANIMAÇÃO)
+  { id: 'animacoes_descricao', label: '5. Descreva o Nível e Tipo de Animações/Efeitos (Gancho, Opcional):', type: 'text', placeholder: 'Ex: "Transições fluidas ao navegar entre telas e micro-interações ao clicar em botões. Não queremos animações exageradas."', required: false },
+  
+  { id: 'cores_preferidas', label: '6. Paleta de Cores Preferida (Detalhe o tema e as cores)', type: 'text', placeholder: 'Ex: "Dark Mode com Amarelo Dourado e Cinza" ou "Pastel Claro com Azul e Rosa"', required: false },
+
+  { id: 'referencia', label: '7. Tem algum site ou app de referência de design/UX que você goste?', type: 'text', placeholder: 'Ex: "Duolingo" ou "Site do Google Fonts"', required: false },
+  { id: 'api_sim_nao', label: '8. O App Precisa de Integrações Externas (APIs)?', type: 'select', options: ['Não', 'Sim'], placeholder: 'Selecione', required: true },
+  { 
+    id: 'api_detalhes', 
+    label: '8.1. Se Sim, Especifique as APIs e o motivo:', 
+    type: 'textarea', 
+    placeholder: 'Ex: "API do Clima para fornecer dados de previsão em tempo real no dashboard."', 
+    conditionalOn: 'api_sim_nao', 
+    conditionValue: 'Sim',
+    required: false
+  },
+  { id: 'gateway_sim_nao', label: '9. O App Precisa de um Gateway de Vendas (Monetização)?', type: 'select', options: ['Não', 'Sim'], placeholder: 'Selecione', required: true },
+  { 
+    id: 'gateway_detalhes', 
+    label: '9.1. Se Sim, Especifique o Gateway e a Finalidade:', 
+    type: 'textarea', 
+    placeholder: 'Ex: "Kiwify, para vender um ebook digital diretamente no app" ou "Cakto, para cobrar uma subscrição mensal de acesso."', 
+    conditionalOn: 'gateway_sim_nao', 
+    conditionValue: 'Sim',
+    required: false
+  },
+];
+
+
+// --- Componentes Reutilizáveis ---
+
+// Cores do Tema Aurora Inspirado:
+const ACCENT_COLOR = 'sky'; 
+const ACCENT_SHADE_LIGHT = 'sky-400';
+const ACCENT_SHADE_DARK = 'sky-600';
+const ACCENT_SHADOW = 'sky-900/50';
+
+const LoadingIndicator = ({ text }) => (
+  <div className={`flex items-center justify-center p-4 text-${ACCENT_SHADE_LIGHT}`}>
+    <Loader2 className="w-5 h-5 animate-spin mr-3" />
+    <span>{text}</span>
+  </div>
+);
+
+const Button = ({ children, onClick, disabled, className = '', icon: Icon, type = 'button', title = '' }) => {
+  return (
+    <button
+      type={type}
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      className={`flex items-center justify-center px-4 py-2 font-semibold rounded-xl transition duration-300 shadow-xl 
+      ${disabled ? 'bg-gray-600 text-gray-400 cursor-not-allowed' : `bg-${ACCENT_SHADE_DARK} hover:bg-${ACCENT_COLOR}-500 active:bg-${ACCENT_COLOR}-700 text-white shadow-${ACCENT_SHADOW}`} 
+      ${className}`}
+    >
+      {Icon && <Icon className="w-5 h-5 mr-2" />}
+      {children}
+    </button>
+  );
+};
+
+const ProjectCard = ({ project, onEdit, onDelete }) => {
+  const isDeletable = project.category === CATEGORIES.PESSOAL;
+
+  return (
+    <div className={`bg-gray-800 p-5 rounded-2xl shadow-2xl border border-gray-700 transition duration-300 flex flex-col justify-between 
+        hover:shadow-3xl hover:shadow-${ACCENT_SHADOW} hover:border-${ACCENT_SHADE_DARK}`}>
+      <div>
+        <h3 className="text-xl font-bold text-gray-200 mb-2">{project.projectName}</h3>
+        <p className={`text-sm text-${ACCENT_SHADE_LIGHT} mb-3 font-medium flex items-center`}>
+          {project.category === CATEGORIES.PESSOAL ? <User className="w-4 h-4 mr-1" /> : <Briefcase className="w-4 h-4 mr-1" />}
+          {project.category}
+        </p>
+        <p className="text-sm text-gray-300 line-clamp-2 mb-1">Objetivo: {project.answers.objetivo}</p>
+        <p className="text-xs text-gray-500 mt-2">Criado em: {new Date(project.createdAt).toLocaleDateString()}</p>
+      </div>
+      <div className="flex space-x-2 mt-4">
+        <Button icon={Edit} onClick={() => onEdit(project)} className="!bg-blue-600 hover:!bg-blue-500 flex-1 rounded-xl">
+          Ver Prompt
+        </Button>
+        {isDeletable && (
+          <Button 
+            icon={Trash2} 
+            onClick={() => onDelete(project.id)} 
+            className="!bg-red-600 hover:!bg-red-500 !p-2 !px-3 rounded-xl" 
+            title="Excluir Projeto"
+          >
+            <span className="sr-only">Excluir</span>
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// --- Hook do Firebase ---
+const useFirebase = () => {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (Object.keys(firebaseConfig).length === 0) {
+        // console.error("Firebase config is missing.");
+        return;
+      }
+
+      const app = initializeApp(firebaseConfig);
+      const firestore = getFirestore(app);
+      const firebaseAuth = getAuth(app);
+
+      setDb(firestore);
+      setAuth(firebaseAuth);
+
+      const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+        if (!user) {
+          try {
+            if (initialAuthToken) {
+              await signInWithCustomToken(firebaseAuth, initialAuthToken);
+            } else {
+              await signInAnonymously(firebaseAuth);
+            }
+          } catch (error) {
+            console.error("Erro ao autenticar:", error);
+          }
+        }
+        setUserId(firebaseAuth.currentUser?.uid || 'anon-user');
+        setIsAuthReady(true);
+      });
+
+      return () => unsubscribe();
+    } catch (error) {
+      console.error("Erro na inicialização do Firebase:", error);
+    }
+  }, []);
+
+  return { db, auth, userId, isAuthReady };
+};
+
+// --- Funções de API ---
+
+const callGeminiApi = async ({ userQuery, systemInstruction, model = 'gemini-2.5-flash-preview-09-2025' }) => {
+  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+  const payload = {
+    contents: [{ parts: [{ text: userQuery }] }],
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+  };
+
+  for (let i = 0; i < 3; i++) { 
+    try {
+      const response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        console.error(`Gemini API Error: Status ${response.status}`, await response.text());
+        throw new Error(`API returned status ${response.status}`);
+      }
+
+      const result = await response.json();
+      const text = result.candidates?.[0]?.content?.parts?.[0]?.text || 'Erro: Não foi possível gerar o prompt.';
+      return text;
+
+    } catch (error) {
+      if (i === 2) {
+        console.error("Erro fatal ao chamar a API Gemini:", error);
+        return `Erro: Falha ao comunicar com o gerador de IA. Detalhes: ${error.message}`;
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
+    }
+  }
+};
+
+const callGeminiUpdateApi = async ({ oldPrompt, changes, type }) => {
+  const systemInstruction = `
+    Você é um Engenheiro de Prompts Focado em Alterações. Sua função é receber um prompt de IA existente (o "Prompt Antigo") e um conjunto de alterações solicitadas (os "Detalhes da Mudança").
+    
+    Sua tarefa é gerar um NOVO prompt de IA que incorpore as mudanças.
+
+    **Instruções Cruciais:**
+    1. **Tipo 'Completo':** Se o tipo for 'completo', gere o prompt inteiro do zero, incorporando todas as informações do Prompt Antigo E as novas alterações. Siga o formato de prompt seuprojeto.ai com todas as seções MANDATÓRIAS.
+    2. **Tipo 'Alteração (Diff)':** Se o tipo for 'alteracao', seu output DEVE ser um prompt CONCISO para a IA que atende a seuprojeto.ai, focado **APENAS** nas alterações necessárias, usando um formato de "patch" ou "diff" textual.
+        - Comece o output com o texto: "MUDANÇA SOLICITADA PARA O PROMPT [NOME DO PROJETO]:"
+        - Liste as mudanças de forma clara e direta (ex: "+ Adicionar funcionalidade X", "- Remover seção Y", "~ Atualizar cor principal para Z").
+        - O Prompt Antigo é a única fonte de verdade para o estado atual. O prompt gerado DEVE ser pequeno e focado APENAS nas instruções de alteração.
+
+    **Restrições:**
+    - Não inclua nenhuma saudação, introdução ou explicação. O output deve ser diretamente o prompt de alteração ou o prompt completo revisado.
+    - O novo prompt DEVE manter o foco no objetivo de gerar um aplicativo REAL e FUNCIONAL, conforme o estilo seuprojeto.ai.
+  `;
+
+  let userQuery;
+  const projectNameMatch = oldPrompt.match(/1\. NOME DO PROJETO\n\n(.+?)\n/i);
+  const projectName = projectNameMatch ? projectNameMatch[1].trim() : "Projeto Desconhecido";
+
+  if (type === 'completo') {
+    userQuery = `
+      Gere um NOVO prompt COMPLETO. O prompt antigo é:
+      ---
+      ${oldPrompt}
+      ---
+      As novas mudanças a incorporar são: "${changes}"
+    `;
+  } else { // 'alteracao'
+    userQuery = `
+      Gere um prompt de ALTERAÇÃO/DIFF CONCISO (Apenas o texto das instruções de mudança).
+      O nome do projeto é: ${projectName}
+      As mudanças solicitadas são: "${changes}"
+      O prompt antigo é fornecido abaixo para contexto:
+      ---
+      ${oldPrompt}
+      ---
+    `;
+  }
+
+  const generatedText = await callGeminiApi({ userQuery, systemInstruction });
+
+  if (type === 'alteracao' && !generatedText.startsWith("MUDANÇA SOLICITADA")) {
+    // Adiciona o cabeçalho se a IA esquecer, para garantir o formato diff
+    return `MUDANÇA SOLICITADA PARA O PROMPT ${projectName.toUpperCase()}:\n\n${generatedText}`;
+  }
+
+  return generatedText;
+};
+
+
+// --- Lógica Principal do App ---
+
+const App = () => {
+  const { db, userId, isAuthReady } = useFirebase();
+
+  // Estados de navegação: 'list', 'questions', 'prompt'
+  const [currentView, setCurrentView] = useState('list'); 
+
+  // Estados de Projetos
+  const [projects, setProjects] = useState([]); 
+
+  // Estados do Gerador de Prompt de IA
+  const [answers, setAnswers] = useState(
+    QUESTIONS.reduce((acc, q) => ({ 
+      ...acc, 
+      [q.id]: q.id === 'categoria' ? CATEGORIES.PESSOAL : (q.type === 'select' && q.options.length > 0 ? q.options[0] : '') 
+    }), { 
+      'categoria': CATEGORIES.PESSOAL,
+      // REMOVIDO o valor inicial pre-preenchido para animacoes_descricao para priorizar a UX de input.
+      'animacoes_descricao': '', 
+      'cores_preferidas': '', 
+      'api_sim_nao': 'Não',
+      'gateway_sim_nao': 'Não',
+      'referencia': '', 
+      'nome': '',
+    }) 
+  );
+  const [currentPrompt, setCurrentPrompt] = useState('');
+  
+  // Estados Globais
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [statusMessage, setStatusMessage] = useState(null);
+  const [isCopied, setIsCopied] = useState(false); 
+  const [selectedCategory, setSelectedCategory] = useState(CATEGORIES.PESSOAL); 
+
+  // Estados para Atualização 
+  const [updateProject, setUpdateProject] = useState(null);
+  const [updateChangeText, setUpdateChangeText] = useState('');
+  const [updatePromptType, setUpdatePromptType] = useState('completo'); 
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+  const [selectedUpdateProjectId, setSelectedUpdateProjectId] = useState('');
+
+  const collectionPath = `/artifacts/${appId}/users/${userId}/prompts`;
+
+  // --- Firestore: Leitura de Projetos ---
+  useEffect(() => {
+    if (!db || !userId || !isAuthReady) return;
+
+    const projectsRef = collection(db, collectionPath);
+    const q = query(projectsRef);
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const projectsData = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data(),
+        category: doc.data().category || CATEGORIES.PESSOAL, 
+      }));
+      setProjects(projectsData);
+    }, (error) => {
+      console.error("Erro ao carregar projetos:", error);
+      setStatusMessage({ type: 'error', text: 'Erro ao carregar projetos.' });
+    });
+
+    return () => unsubscribe();
+  }, [db, userId, isAuthReady]);
+
+  // --- Firestore: Salvar Projeto (Usado para auto-save de novos e update manual) ---
+  const saveProject = async (promptToSave) => {
+    if (!db || !userId) {
+      setStatusMessage({ type: 'error', text: 'Erro: Utilizador não autenticado ou DB indisponível.' });
+      return;
+    }
+
+    try {
+      // Tenta extrair o nome do prompt gerado, caso a IA tenha escolhido
+      let projectName = answers.nome;
+      if (!projectName) {
+          const nameMatch = promptToSave.match(/1\. NOME DO PROJETO\n\n(.+?)\n/i);
+          projectName = nameMatch ? nameMatch[1].trim() : `Projeto Sem Nome - ${new Date().getTime()}`;
+      }
+      
+      const projectData = {
+        userId,
+        projectName,
+        answers,
+        generatedPrompt: promptToSave,
+        category: answers.categoria,
+        createdAt: new Date().getTime(),
+      };
+
+      const newDocRef = doc(collection(db, collectionPath));
+      await setDoc(newDocRef, projectData);
+
+      setStatusMessage({ type: 'success', text: `Projeto "${projectName}" salvo automaticamente!` });
+      setCurrentView('list');
+      setSelectedCategory(answers.categoria); 
+
+    } catch (error) {
+      console.error("Erro ao salvar projeto:", error);
+      setStatusMessage({ type: 'error', text: `Erro ao salvar projeto: ${error.message}` });
+    }
+  };
+
+  // --- Firestore: Excluir Projeto ---
+  const deleteProject = async (id) => {
+    if (!db || !userId) return;
+    
+    const projectToDelete = projects.find(p => p.id === id);
+    if (projectToDelete.category !== CATEGORIES.PESSOAL) {
+      setStatusMessage({ type: 'error', text: 'Erro: Projetos de Trabalho não podem ser excluídos.' });
+      return;
+    }
+    
+    // CORREÇÃO: Removendo window.confirm() e usando apenas StatusMessage para feedback, 
+    // pois 'confirm' é estritamente proibido e quebra em iframes.
+    setStatusMessage({ type: 'warning', text: `Excluindo projeto "${projectToDelete.projectName}"... (Ação Irreversível)` });
+
+    try {
+      await deleteDoc(doc(db, collectionPath, id));
+      setStatusMessage({ type: 'success', text: 'Projeto excluído com sucesso.' });
+    } catch (error) {
+      console.error("Erro ao excluir projeto:", error);
+      setStatusMessage({ type: 'error', text: 'Erro ao excluir projeto.' });
+    }
+  };
+
+  // --- Geração de Prompt (Gemini API) ---
+  const generatePrompt = async (e) => {
+    e.preventDefault();
+    setIsGenerating(true);
+    setStatusMessage(null);
+
+    const preprocessor = 'CSS Simples/Tailwind'; 
+    const projectName = answers.nome; 
+    
+    // NOVO TEXTO PADRÃO REFORÇADO PARA ANIMAÇÃO (se o utilizador não preencheu)
+    const defaultAnimacoes = 'Animações fluidas e micro-interações são ESSENCIAIS, para criar um design cativante. Use transições suaves e efeitos de elevação/sombra (como hover e focus) em todos os elementos de UI/UX.';
+    const animacoes = answers.animacoes_descricao || defaultAnimacoes; 
+    
+    const cores = answers.cores_preferidas || 'Soft Dark Mode (Fundo cinza escuro, texto claro) e Azul Elétrico/Ciano (Sky Blue) como cor principal de destaque.'; 
+
+    const answeredQuestions = QUESTIONS.filter(q => 
+        (!q.conditionalOn || answers[q.conditionalOn] === q.conditionValue) && 
+        (q.required || answers[q.id])
+    );
+
+    const formattedAnswers = answeredQuestions.map(q => {
+      const value = answers[q.id];
+      if (!value && q.id !== 'nome') return null; 
+      
+      if (q.id === 'nome' && !value) return null; 
+
+      return `\n- ${q.label.replace(/^\d+\. /, '')}: ${value}`;
+    }).filter(Boolean).join('');
+
+    const systemInstruction = `
+      Você é um Gerador de Prompts Mestre para a 'seuprojeto.ai', uma IA especializada em desenvolvimento de software com foco em design encantador e performance, com uma estética inspirada em estúdios de design moderno como o 'Aurora Studios'.
+      
+      **INSTRUÇÃO DO NOME (MANDATÓRIO):** Se o campo 'Nome Desejado' estiver VAZIO, você DEVE gerar um nome criativo e adequado para o aplicativo (ex: 'FocusFlow', 'TaskMaster') com base no seu Objetivo Principal. Este nome GERADO deve ser usado na seção '1. NOME DO PROJETO' do prompt final. Se o utilizador forneceu um nome, use-o exatamente como está.
+
+      Sua tarefa é converter as respostas detalhadas do utilizador em um prompt ÚNICO, EXTREMAMENTE DETALHADO, e TECNICAMENTE PRECISO, que a seuprojeto.ai possa usar para gerar um aplicativo.
+
+      **INSTRUÇÃO CRÍTICA:** O prompt gerado para a seuprojeto.ai DEVE ter a saída do código do aplicativo REAL e FUNCIONAL imediatamente. O prompt NÃO DEVE solicitar ou criar uma descrição, cenário, ou aplicativo fictício. A seuprojeto.ai DEVE PROSSEGUIR DIRETAMENTE com a geração do código solicitado.
+
+      O prompt gerado DEVE ser formatado para ser lido diretamente pela IA.
+      UTILIZE APENAS MARKDOWN E ESTRUTURA O PROMPT com as seguintes seções MANDATÓRIAS.
+      NÃO INCLUA QUALQUER TÍTULO OU CONVERSA DE INTRODUÇÃO antes da primeira seção de Markdown.
+
+      1. NOME DO PROJETO
+      2. CATEGORIA (Trabalho/Pessoal - Deve ser incluída no prompt final.)
+      3. OBJETIVO GERAL (Este objetivo também serve como a principal funcionalidade.)
+      4. FUNCIONALIDADES PRINCIPAIS (Use o campo 'Como quer que o App funcione' para inferir as funcionalidades e detalhá-las aqui. Se não houver, crie uma seção baseada no Objetivo Geral.)
+      5. PÚBLICO ALVO (Se fornecido, detalhe. Caso contrário, declare 'Público Geral'.)
+      6. REFERÊNCIA DE DESIGN E UX (Obrigatório, mesmo que vazio: Use a resposta do utilizador para fornecer uma referência de site/app que a seuprojeto.ai deve usar para se inspirar no design, estética e experiência do utilizador. Se nenhuma referência for fornecida, use 'Design de Estúdio Moderno e Limpo como o Aurora Studios'.)
+      7. INFRAESTRUTURA TÉCNICA (DEVE OBRIGATORIAMENTE usar Firebase Firestore para persistência de dados. A seuprojeto.ai deve gerar um código React/Angular/HTML que inclua a configuração e a lógica de autenticação com o __initial_auth_token e a conexão ao Firestore.)
+      8. REQUISITOS DE API (Inclua os detalhes fornecidos ou a declaração de "Nenhuma Integração Necessária".)
+      9. REQUISITOS DE VENDA/MONETIZAÇÃO (Use as respostas do utilizador para detalhar o gateway de vendas (Cakto, Kiwify, Kirvano, etc.) e a finalidade da monetização. Se não houver, declare "Nenhuma Monetização Necessária".)
+      10. REQUISITOS VISUAIS E DE ANIMAÇÃO (MANDATÓRIO):
+         - Pré-processador CSS: O código gerado DEVE utilizar ${preprocessor} para o styling. Se for 'CSS Simples/Tailwind', use apenas classes Tailwind.
+         - Paleta de Cores e Tema: **${cores}** (Esta é a preferência do utilizador, a IA DEVE SEGUIR ESTA PALETA).
+         - Animação e Efeitos (Gancho): **${animacoes}**. O código gerado DEVE seguir esta intensidade de animações para os elementos de UI/UX, para maximizar o apelo visual e o "Lovable Design". Use técnicas como Sprites, animações 3D (Three.js), ou SVG/CSS 3D conforme apropriado para a intensidade escolhida. O texto desta seção DEVE ser incluído no prompt final gerado.
+         - UI/UX: Design com cantos **muito arredondados (rounded-xl/2xl)**, gradientes sutis e efeitos de sombra adequados ao tema escolhido.
+
+      11. TRATAMENTO DE ERROS (IMPLÍCITO): O tratamento de erros deve ser amigável e informativo, com mensagens claras na UI, sem usar 'alert()' ou 'confirm()'.
+
+      O tom deve ser profissional, direto e técnico.
+    `;
+
+    const finalAnswers = formattedAnswers;
+
+    const userQuery = `
+      Gere o prompt para a 'seuprojeto.ai' com base nas seguintes especificações do utilizador. A seuprojeto.ai DEVE gerar o código REAL do app após receber este prompt. A categoria selecionada é: ${answers.categoria}
+      ${!projectName ? "\n**INFORMAÇÃO ADICIONAL:** O utilizador não forneceu um nome. Gere um nome criativo e use-o na seção 'NOME DO PROJETO'." : ""}
+      ${finalAnswers}
+    `;
+
+    const generatedText = await callGeminiApi({ userQuery, systemInstruction });
+
+    setCurrentPrompt(generatedText);
+    setIsGenerating(false);
+
+    // Salvamento automático e navegação para a lista
+    if (generatedText && !generatedText.startsWith('Erro:')) {
+        await saveProject(generatedText);
+        // A navegação para 'list' é feita dentro de saveProject em caso de sucesso.
+    } else {
+        setStatusMessage({ type: 'error', text: generatedText.replace('Erro: ', '') });
+    }
+  };
+
+  const handleUpdateGeneration = async (e) => {
+    e.preventDefault();
+    if (!updateProject || !updateChangeText) return;
+
+    setIsGenerating(true);
+    setStatusMessage(null);
+    setIsUpdateModalOpen(false);
+
+    const generatedText = await callGeminiUpdateApi({
+      oldPrompt: updateProject.generatedPrompt,
+      changes: updateChangeText,
+      type: updatePromptType
+    });
+
+    setUpdateProject(updateProject); // Mantém o projeto selecionado para salvar
+    setCurrentPrompt(generatedText);
+    setIsGenerating(false);
+    setCurrentView('prompt');
+
+    if (updatePromptType === 'alteracao') {
+      setStatusMessage({ 
+        type: 'success', 
+        text: 'Prompt de alteração gerado. Copie o prompt e use-o para gerar a modificação do seu código na sua Immersive original.' 
+      });
+    } else {
+      setStatusMessage({ 
+        type: 'success', 
+        text: `Prompt completo revisado gerado. Você pode usá-lo para substituir o Prompt Antigo no projeto "${updateProject.projectName}".` 
+      });
+    }
+  };
+
+
+  // --- Handlers de Estado e Navegação ---
+
+  const handleInputChange = (e) => {
+    const { id, value } = e.target;
+    setAnswers(prev => ({ ...prev, [id]: value }));
+  };
+
+  const handleStartUpdateModal = () => {
+    const currentCategoryProjects = projects.filter(p => p.category === selectedCategory);
+
+    if (currentCategoryProjects.length === 0) {
+      setStatusMessage({ type: 'warning', text: `Crie um projeto na categoria "${selectedCategory}" primeiro para poder atualizá-lo.` });
+      return;
+    }
+    setUpdateProject(null);
+    setSelectedUpdateProjectId(currentCategoryProjects[0].id);
+    setUpdateChangeText('');
+    setUpdatePromptType('completo');
+    setIsUpdateModalOpen(true);
+  };
+
+  const handleModalProjectSelect = (e) => {
+    const projectId = e.target.value;
+    setSelectedUpdateProjectId(projectId);
+    setUpdateProject(projects.find(p => p.id === projectId));
+  }
+
+  useEffect(() => {
+    if (isUpdateModalOpen && projects.length > 0) {
+      const currentCategoryProjects = projects.filter(p => p.category === selectedCategory);
+      const initialProject = currentCategoryProjects.find(p => p.id === selectedUpdateProjectId) || currentCategoryProjects[0];
+      setUpdateProject(initialProject);
+    }
+  }, [isUpdateModalOpen, projects, selectedUpdateProjectId, selectedCategory]);
+
+
+  const handleEditPrompt = (project) => {
+    setCurrentPrompt(project.generatedPrompt);
+    setUpdateProject(project); 
+    setCurrentView('prompt');
+  };
+
+  const handleSaveUpdatedPrompt = async () => {
+    if (!updateProject || !currentPrompt) return;
+
+    try {
+      const docRef = doc(db, collectionPath, updateProject.id);
+      await updateDoc(docRef, {
+        generatedPrompt: currentPrompt,
+        updatedAt: new Date().getTime(),
+      });
+      setStatusMessage({ type: 'success', text: `Prompt do projeto "${updateProject.projectName}" atualizado com sucesso no banco de dados!` });
+      setCurrentView('list');
+      setUpdateProject(null);
+    } catch (error) {
+      console.error("Erro ao atualizar o prompt no DB:", error);
+      setStatusMessage({ type: 'error', text: 'Erro ao salvar a alteração.' });
+    }
+  };
+
+  const handleCopyPrompt = async () => {
+    if (!currentPrompt) return;
+    const textToCopy = currentPrompt;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setIsCopied(true);
+      setTimeout(() => setIsCopied(false), 2000);
+      setStatusMessage({ type: 'success', text: 'Prompt copiado para a área de transferência!' });
+    } catch (err) {
+      console.error('Falha ao copiar:', err);
+      // Fallback para ambientes que não suportam navigator.clipboard.writeText
+      const textArea = document.createElement("textarea");
+      textArea.value = textToCopy;
+      document.body.appendChild(textArea);
+      textArea.focus();
+      textArea.select();
+      try {
+        document.execCommand('copy');
+        setIsCopied(true);
+        setTimeout(() => setIsCopied(false), 2000);
+        setStatusMessage({ type: 'success', text: 'Prompt copiado para a área de transferência! (Fallback)' });
+      } catch (err) {
+        setStatusMessage({ type: 'error', text: 'Erro ao copiar o prompt. Por favor, selecione e copie manualmente.' });
+      } finally {
+        document.body.removeChild(textArea);
+      }
+    }
+  };
+
+
+  // --- Renderização de Views ---
+
+  const renderStatus = () => {
+    if (!statusMessage) return null;
+    const Icon = statusMessage.type === 'success' ? CheckCircle : (statusMessage.type === 'warning' ? CornerUpRight : XCircle);
+    const bgColor = statusMessage.type === 'success' ? 'bg-green-900 border-green-700 text-green-300' : 
+                    (statusMessage.type === 'warning' ? 'bg-yellow-900 border-yellow-700 text-yellow-300' : 'bg-red-900 border-red-700 text-red-300');
+
+    return (
+      <div className={`flex items-center p-3 mb-6 rounded-xl border ${bgColor}`} role="alert">
+        <Icon className="w-5 h-5 mr-2" />
+        <p>{statusMessage.text}</p>
+      </div>
+    );
+  };
+
+  const renderQuestionsForm = () => (
+    <div className="p-8 bg-gray-800 rounded-2xl shadow-3xl border border-gray-700">
+      <h2 className={`text-3xl font-extrabold text-${ACCENT_SHADE_LIGHT} mb-4 flex items-center`}>
+        <Feather className="w-7 h-7 mr-2" /> Novo Prompt: Especificações
+      </h2>
+      <p className="text-gray-400 mb-6 border-b border-gray-700 pb-4">
+        Foco nas especificações. O app será gerado pela **seuprojeto.ai** com a estética inspirada na **Aurora Studios** (Dark, Azul Elétrico, Arredondado).
+      </p>
+      <form onSubmit={generatePrompt} className="space-y-6">
+        {QUESTIONS.map((q) => {
+          if (q.conditionalOn && answers[q.conditionalOn] !== q.conditionValue) {
+            return null;
+          }
+
+          const isRequired = q.required; 
+
+          return (
+            <div key={q.id} className="flex flex-col">
+              <label htmlFor={q.id} className="mb-1 font-semibold text-gray-200">
+                {q.label} {!isRequired && <span className="text-gray-500 font-normal">(Opcional)</span>} {isRequired && <span className="text-red-500">*</span>}
+              </label>
+              {q.type === 'textarea' ? (
+                <textarea
+                  id={q.id}
+                  value={answers[q.id]}
+                  onChange={handleInputChange}
+                  required={isRequired}
+                  rows="3"
+                  className={`w-full p-3 border border-gray-600 rounded-xl bg-gray-700 text-gray-100 placeholder-gray-400 focus:ring-2 focus:ring-${ACCENT_SHADE_LIGHT} transition duration-150 shadow-inner`}
+                  placeholder={q.placeholder}
+                />
+              ) : q.type === 'select' ? (
+                <select
+                  id={q.id}
+                  value={answers[q.id]}
+                  onChange={handleInputChange}
+                  required={isRequired}
+                  className={`w-full p-3 border border-gray-600 bg-gray-700 text-gray-100 rounded-xl focus:ring-2 focus:ring-${ACCENT_SHADE_LIGHT} transition duration-150 shadow-inner`}
+                >
+                  <option value="" disabled>{q.placeholder}</option>
+                  {q.options.map(opt => (
+                    <option key={opt} value={opt}>{opt}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  id={q.id}
+                  value={answers[q.id]}
+                  onChange={handleInputChange}
+                  required={isRequired}
+                  className={`w-full p-3 border border-gray-600 rounded-xl bg-gray-700 text-gray-100 placeholder-gray-400 focus:ring-2 focus:ring-${ACCENT_SHADE_LIGHT} transition duration-150 shadow-inner`}
+                  placeholder={q.placeholder}
+                />
+              )}
+            </div>
+          );
+        })}
+        <div className="flex justify-end space-x-3 pt-4">
+          <Button onClick={() => setCurrentView('list')} className="!bg-gray-600 hover:!bg-gray-500">
+            Cancelar
+          </Button>
+          <Button type="submit" icon={Zap} disabled={isGenerating} className="rounded-2xl">
+            {isGenerating ? <LoadingIndicator text="Gerando e Salvando..." /> : 'Gerar e Salvar Prompt'}
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+
+  const renderPromptDisplay = () => (
+    <div className="p-8 bg-gray-800 rounded-2xl shadow-3xl border border-gray-700">
+      <h2 className={`text-3xl font-extrabold text-${ACCENT_SHADE_LIGHT} mb-4`}>
+        {updateProject ? `Prompt de ${updatePromptType === 'completo' ? 'Revisão' : 'Alteração'} - ${updateProject.projectName}` : 'Prompt Salvo'}
+      </h2>
+      {isGenerating ? (
+        <LoadingIndicator text="Finalizando a geração..." />
+      ) : (
+        <div className="bg-gray-900 p-5 border border-gray-700 rounded-xl mb-6 max-h-[60vh] overflow-y-auto shadow-inner">
+          <pre className="whitespace-pre-wrap font-mono text-sm text-gray-300">{currentPrompt}</pre>
+        </div>
+      )}
+      <div className="flex justify-between space-x-3 mt-4">
+        <Button onClick={() => { setCurrentView('list'); setUpdateProject(null); }} className="!bg-gray-600 hover:!bg-gray-500 rounded-2xl">
+          Voltar à Lista
+        </Button>
+        <div className="flex space-x-3">
+          <Button 
+            icon={Copy} 
+            onClick={handleCopyPrompt} 
+            disabled={isGenerating || isCopied || !currentPrompt}
+            className={`transition duration-300 rounded-2xl ${isCopied ? '!bg-green-600 hover:!bg-green-600' : ''}`}
+            title="Copiar prompt para a área de transferência"
+          >
+            {isCopied ? 'Copiado!' : 'Copiar Prompt'}
+          </Button>
+
+          {/* O botão de salvar só aparece se estivermos no contexto de atualização/edição de um projeto existente */}
+          {updateProject && (
+            <Button icon={Save} onClick={handleSaveUpdatedPrompt} disabled={isGenerating} className="rounded-2xl">
+              Salvar Alteração
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderUpdateModal = () => {
+    if (!isUpdateModalOpen) return null;
+
+    const currentCategoryProjects = projects.filter(p => p.category === selectedCategory);
+
+    return (
+      <div className="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50 p-4">
+        <form onSubmit={handleUpdateGeneration} className="bg-gray-800 p-8 rounded-2xl shadow-3xl border border-gray-700 w-full max-w-lg space-y-5">
+          <h3 className={`text-2xl font-bold text-${ACCENT_SHADE_LIGHT}`}>Atualizar Projeto Existente ({selectedCategory})</h3>
+          <p className="text-gray-400">Selecione o projeto e descreva a mudança desejada.</p>
+          
+          <div>
+            <label className="mb-1 font-semibold text-gray-200 block">
+              Projeto a Atualizar:
+            </label>
+            <select
+              value={selectedUpdateProjectId}
+              onChange={handleModalProjectSelect}
+              required
+              className={`w-full p-3 border border-gray-600 bg-gray-700 text-gray-100 rounded-xl focus:ring-2 focus:ring-${ACCENT_SHADE_LIGHT} transition duration-150 shadow-inner`}
+              disabled={currentCategoryProjects.length === 0}
+            >
+              {currentCategoryProjects.map(p => (
+                <option key={p.id} value={p.id}>{p.projectName}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="changeText" className="mb-1 font-semibold text-gray-200 block">
+              O que você quer mudar/adicionar?
+            </label>
+            <textarea
+              id="changeText"
+              value={updateChangeText}
+              onChange={(e) => setUpdateChangeText(e.target.value)}
+              required
+              rows="4"
+              className={`w-full p-3 border border-gray-600 rounded-xl bg-gray-700 text-gray-100 placeholder-gray-400 focus:ring-2 focus:ring-${ACCENT_SHADE_LIGHT} transition duration-150 shadow-inner`}
+              placeholder="Ex: 'Mudar a cor principal de ciano para rosa. Adicionar um botão de exportar dados.'"
+            />
+          </div>
+
+          <div className="border p-4 rounded-xl bg-gray-900 border-gray-700">
+            <label className="mb-2 font-semibold text-gray-200 block">
+              Tipo de Prompt:
+            </label>
+            <div className="flex space-x-6">
+              <label className="flex items-center text-gray-300">
+                <input
+                  type="radio"
+                  name="promptType"
+                  value="completo"
+                  checked={updatePromptType === 'completo'}
+                  onChange={() => setUpdatePromptType('completo')}
+                  className={`form-radio text-${ACCENT_SHADE_DARK} h-5 w-5 bg-gray-700 border-gray-500`}
+                />
+                <span className="ml-2 text-sm font-medium">Prompt Completo</span>
+              </label>
+              <label className="flex items-center text-gray-300">
+                <input
+                  type="radio"
+                  name="promptType"
+                  value="alteracao"
+                  checked={updatePromptType === 'alteracao'}
+                  onChange={() => setUpdatePromptType('alteracao')}
+                  className={`form-radio text-${ACCENT_SHADE_DARK} h-5 w-5 bg-gray-700 border-gray-500`}
+                />
+                <span className="ml-2 text-sm font-medium">Prompt de Alteração (Diff)</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="flex justify-end space-x-3 pt-4">
+            <Button type="button" onClick={() => setIsUpdateModalOpen(false)} className="!bg-gray-600 hover:!bg-gray-500 rounded-2xl">
+              Cancelar
+            </Button>
+            <Button type="submit" icon={Zap} disabled={isGenerating || !updateChangeText || !updateProject} className="rounded-2xl">
+              {isGenerating ? 'Gerando Atualização...' : 'Gerar Prompt de Atualização'}
+            </Button>
+          </div>
+        </form>
+      </div>
+    );
+  };
+
+  const renderProjectList = () => {
+    const filteredProjects = projects.filter(p => p.category === selectedCategory);
+    
+    return (
+      <div className="p-8 bg-gray-800 rounded-2xl shadow-3xl border border-gray-700">
+        <div className="flex flex-col sm:flex-row justify-between items-center mb-6 space-y-4 sm:space-y-0">
+          <h2 className={`text-3xl font-extrabold text-${ACCENT_SHADE_LIGHT} flex items-center`}>
+            <List className="w-7 h-7 mr-2" />
+            Meus Projetos seuprojeto.ai
+          </h2>
+          <div className="flex space-x-3 w-full sm:w-auto">
+            <Button 
+              icon={Zap} 
+              onClick={() => setCurrentView('questions')} 
+              className="flex-1 sm:flex-none !bg-green-600 hover:!bg-green-500 rounded-2xl"
+            >
+              Gerar Novo Script
+            </Button>
+            <Button 
+              icon={CornerUpRight} 
+              onClick={handleStartUpdateModal} 
+              disabled={!isAuthReady || filteredProjects.length === 0}
+              className="flex-1 sm:flex-none rounded-2xl"
+            >
+              Atualizar Projeto
+            </Button>
+          </div>
+        </div>
+
+        {/* Abas de Categoria */}
+        <div className="flex mb-6 border-b border-gray-700">
+          {[CATEGORIES.PESSOAL, CATEGORIES.TRABALHO].map(category => (
+            <button
+              key={category}
+              onClick={() => setSelectedCategory(category)}
+              className={`flex-1 py-3 px-4 text-center font-semibold transition duration-200 border-b-2 
+                ${selectedCategory === category
+                  ? `border-${ACCENT_SHADE_DARK} text-${ACCENT_SHADE_LIGHT} bg-gray-700/50` 
+                  : 'border-transparent text-gray-500 hover:text-gray-300 hover:border-gray-600'
+                }`}
+            >
+              {category === CATEGORIES.PESSOAL ? <User className="w-5 h-5 inline-block mr-2" /> : <Briefcase className="w-5 h-5 inline-block mr-2" />}
+              {category} ({projects.filter(p => p.category === category).length})
+            </button>
+          ))}
+        </div>
+
+        {/* Lista de Projetos Filtrada */}
+        {!isAuthReady || !userId ? (
+          <LoadingIndicator text="Conectando ao Firebase..." />
+        ) : filteredProjects.length === 0 ? (
+          <div className="text-center p-10 border-2 border-dashed border-gray-700 rounded-2xl text-gray-500 bg-gray-900 shadow-inner">
+            <Moon className="w-8 h-8 mx-auto mb-4 text-gray-600" />
+            <p className="text-lg font-medium mb-2">Nenhum projeto salvo na categoria "{selectedCategory}".</p>
+            <p>Clique em "Gerar Novo Script" para começar a criar seu app aqui.</p>
+            <p className="mt-4 text-xs">ID do Utilizador: <span className="font-mono">{userId}</span></p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {filteredProjects.map(project => (
+              <ProjectCard
+                key={project.id}
+                project={project}
+                onEdit={handleEditPrompt}
+                onDelete={deleteProject}
+              />
+            ))}
+          </div>
+        )}
+        {renderUpdateModal()}
+      </div>
+    );
+  };
+
+
+  const renderContent = () => {
+    switch (currentView) {
+      case 'questions':
+        return renderQuestionsForm();
+      case 'prompt':
+        return renderPromptDisplay();
+      case 'list':
+      default:
+        return renderProjectList();
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-950 p-4 sm:p-10 font-[Inter] text-gray-100">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        .font-\\[Inter\\] { font-family: 'Inter', sans-serif; }
+      `}</style>
+      
+      <header className="text-center mb-10">
+        <h1 className="text-4xl font-extrabold text-gray-50">
+          <span className={`text-${ACCENT_SHADE_LIGHT}`}>seuprojeto.ai</span> Gerador de Prompt
+        </h1>
+        <p className="text-xl text-gray-400 mt-2">Design inspirado no estilo **Aurora Studios**: Lovable, clean e enérgico.</p>
+      </header>
+
+      <main className="max-w-5xl mx-auto">
+        {renderStatus()}
+        {renderContent()}
+      </main>
+    </div>
+  );
+};
+
+export default App;
